@@ -1,0 +1,251 @@
+name: Build Google Weather 2026 Icon Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      icon_set:
+        description: "选择图标风格 (set-6=2026最新描边渐变 / set-5=纯描边)"
+        required: true
+        default: "set-6"
+        type: choice
+        options:
+          - set-6
+          - set-5
+      theme_mode:
+        description: "主题模式 (auto=自动随系统深浅切换 / dark=固定深色 / light=固定浅色)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - dark
+          - light
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout template repo
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install SVG converter (librsvg)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y librsvg2-bin
+
+      - name: Clone official Google Weather Icons collection
+        run: |
+          git clone --depth 1 https://github.com/mrdarrengriffin/google-weather-icons.git /tmp/gwi
+
+      - name: Replace icons with 2026 SVGs and rebrand package
+        env:
+          ICON_SET: ${{ inputs.icon_set }}
+          THEME_MODE: ${{ inputs.theme_mode }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, re, subprocess, xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          icon_set = os.environ.get("ICON_SET", "set-6")
+          theme_mode = os.environ.get("THEME_MODE", "auto")
+          gwi_root = Path("/tmp/gwi")
+          icons_data = json.loads((gwi_root / "icons.json").read_text(encoding="utf-8"))
+          sets_meta = icons_data.get("sets", {})
+          conditions = icons_data.get("conditions", {})
+
+          # 1. 建立从所有文件名/别名到 icons.json 标准天气条目的反向索引
+          lookup = {}
+          for cond_key, cond_obj in conditions.items():
+              lookup[cond_key.lower()] = (cond_key, "default")
+              for alias in cond_obj.get("aliases", []):
+                  lookup.setdefault(alias.lower(), (cond_key, "default"))
+              for s_name, variants in cond_obj.get("sets", {}).items():
+                  if isinstance(variants, dict):
+                      for var_name, fname in variants.items():
+                          if isinstance(fname, str):
+                              stem = Path(fname).stem.lower()
+                              lookup[stem] = (cond_key, var_name)
+
+          # 2. 解析 drawable_filter.xml 获取 Breezy Weather 标准天气键映射
+          filter_xml = Path("app/src/main/res/xml/drawable_filter.xml")
+          drawable_to_breezy = {}
+          if filter_xml.exists():
+              try:
+                  tree = ET.parse(filter_xml)
+                  for item in tree.getroot().iter("item"):
+                      n = (item.attrib.get("name") or "").strip().lower()
+                      v = (item.attrib.get("value") or "").strip().lower()
+                      if n and v:
+                          drawable_to_breezy[v] = n
+              except Exception as e:
+                  print(f"[WARN] Failed parsing drawable_filter.xml: {e}")
+
+          # 3. Breezy 通用名称到 Google 条件键的兜底映射表
+          breezy_fallbacks = {
+              "clear": ["clear", "sunny"],
+              "partly_cloudy": ["partly_cloudy", "mostly_sunny", "partly_sunny"],
+              "cloudy": ["cloudy", "mostly_cloudy"],
+              "rain": ["rain", "showers", "showers_rain", "scattered_showers"],
+              "snow": ["snow", "snow_showers", "scattered_snow_showers", "flurries"],
+              "sleet": ["mixed_rain_snow", "sleet", "wintry_mix", "icy", "freezing_rain"],
+              "snow_rain": ["mixed_rain_snow", "sleet", "wintry_mix"],
+              "hail": ["mixed_rain_hail_rain_sleet", "hail", "icy"],
+              "fog": ["haze_fog_dust_smoke", "fog"],
+              "haze": ["haze_fog_dust_smoke", "haze"],
+              "wind": ["windy", "wind", "tornado"],
+              "thunder": ["isolated_thunderstorms", "scattered_thunderstorms", "thunderstorms"],
+              "thunderstorm": ["strong_thunderstorms", "isolated_scattered_thunderstorms", "thunderstorms"],
+              "thunderstorms": ["strong_thunderstorms", "isolated_scattered_thunderstorms", "thunderstorms"],
+          }
+
+          def find_condition(stem: str):
+              candidates = [stem.lower()]
+              if stem.lower() in drawable_to_breezy:
+                  candidates.append(drawable_to_breezy[stem.lower()])
+
+              for raw in candidates:
+                  if raw in lookup:
+                      return lookup[raw]
+                  clean = re.sub(r"^(ic_)?(weather_)?", "", raw)
+                  if clean in lookup:
+                      return lookup[clean]
+                  variant = "default"
+                  base = clean
+                  if clean.endswith("_day"):
+                      variant = "day"
+                      base = clean[:-4]
+                  elif clean.endswith("_night"):
+                      variant = "night"
+                      base = clean[:-6]
+                  if base in lookup:
+                      return (lookup[base][0], variant if variant != "default" else lookup[base][1])
+                  for fb in breezy_fallbacks.get(base, []):
+                      if fb in lookup:
+                          return (lookup[fb][0], variant if variant != "default" else lookup[fb][1])
+              return None
+
+          def resolve_svg(cond_key: str, variant: str, theme: str):
+              order = [icon_set, "set-5", "set-4"] if icon_set == "set-6" else [icon_set, "set-6", "set-4"]
+              cond_sets = conditions.get(cond_key, {}).get("sets", {})
+              for s in order:
+                  s_variants = cond_sets.get(s)
+                  if not isinstance(s_variants, dict):
+                      continue
+                  fname = (
+                      s_variants.get(variant)
+                      or s_variants.get("default")
+                      or s_variants.get("day")
+                      or next(iter(s_variants.values()), None)
+                  )
+                  if not fname:
+                      continue
+                  tpl = sets_meta.get(s, {}).get("path_template", f"sets/{s}/{{theme}}/{{filename}}")
+                  for t in ([theme, "light"] if theme == "dark" else [theme, "dark"]):
+                      rel = tpl.replace("{theme}", t).replace("{filename}", fname)
+                      p = gwi_root / rel
+                      if p.exists() and p.suffix.lower() == ".svg":
+                          return p, f"{s}/{t}/{fname}"
+              return None, None
+
+          def render_png(svg_path: Path, out_png: Path):
+              out_png.parent.mkdir(parents=True, exist_ok=True)
+              subprocess.run(
+                  ["rsvg-convert", "-w", "256", "-h", "256", str(svg_path), "-o", str(out_png)],
+                  check=True,
+              )
+
+          res_drawable = Path("app/src/main/res/drawable")
+          res_drawable_night = Path("app/src/main/res/drawable-night")
+
+          replaced, missed = 0, []
+          for png in sorted(res_drawable.glob("*.png")):
+              stem = png.stem
+              if stem.startswith(("ic_launcher", "preview")):
+                  continue
+              match = find_condition(stem)
+              if not match:
+                  missed.append(stem)
+                  print(f"[MISS] {png.name} (kept original)")
+                  continue
+              cond_key, variant = match
+              if theme_mode == "auto":
+                  svg_l, desc_l = resolve_svg(cond_key, variant, "light")
+                  svg_d, desc_d = resolve_svg(cond_key, variant, "dark")
+                  if svg_l:
+                      render_png(svg_l, png)
+                      replaced += 1
+                      print(f"[OK-LIGHT] {png.name} <- {desc_l}")
+                  if svg_d:
+                      render_png(svg_d, res_drawable_night / png.name)
+                      print(f"[OK-DARK ] drawable-night/{png.name} <- {desc_d}")
+              else:
+                  svg_p, desc = resolve_svg(cond_key, variant, theme_mode)
+                  if svg_p:
+                      render_png(svg_p, png)
+                      replaced += 1
+                      print(f"[OK-{theme_mode.upper()}] {png.name} <- {desc}")
+                  else:
+                      missed.append(stem)
+
+          print(f"\n=== Summary: replaced={replaced}, missed={len(missed)} ({missed}) ===")
+
+          # 4. 修改 applicationId 与应用名，避免与原版 v4 冲突
+          gradle_file = Path("app/build.gradle.kts")
+          if not gradle_file.exists():
+              gradle_file = Path("app/build.gradle")
+          if gradle_file.exists():
+              gtxt = gradle_file.read_text(encoding="utf-8")
+              new_pkg = f"com.custom.googleweather2026.{icon_set.replace('-', '')}"
+              gtxt = re.sub(r'(applicationId\s*=?\s*")[^"]+(")', rf'\g<1>{new_pkg}\g<2>', gtxt)
+              gradle_file.write_text(gtxt, encoding="utf-8")
+              print(f"[INFO] Updated applicationId -> {new_pkg}")
+
+          strings_file = Path("app/src/main/res/values/strings.xml")
+          if strings_file.exists():
+              stxt = strings_file.read_text(encoding="utf-8")
+              stxt = re.sub(
+                  r'(<string\s+name="app_name"[^>]*>).*?(</string>)',
+                  rf'\g<1>Google Weather 2026 ({icon_set})\g<2>',
+                  stxt,
+              )
+              strings_file.write_text(stxt, encoding="utf-8")
+              print("[INFO] Updated app_name")
+          PYEOF
+
+      - name: Build and sign APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease || ./gradlew assembleDebug
+
+          mkdir -p output
+          RAW_APK=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          echo "Found APK: $RAW_APK"
+          FINAL_APK="output/GoogleWeatherIcons-2026-${{ inputs.icon_set }}-${{ inputs.theme_mode }}.apk"
+
+          if [[ "$RAW_APK" == *"unsigned"* ]]; then
+            BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+            keytool -genkeypair -v -keystore /tmp/custom.jks -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias weather2026 -storepass 123456 -keypass 123456 \
+              -dname "CN=CustomWeather,O=Personal,C=US"
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$RAW_APK" /tmp/aligned.apk
+            "$BUILD_TOOLS/apksigner" sign --ks /tmp/custom.jks \
+              --ks-key-alias weather2026 --ks-pass pass:123456 --key-pass pass:123456 \
+              --out "$FINAL_APK" /tmp/aligned.apk
+          else
+            cp "$RAW_APK" "$FINAL_APK"
+          fi
+          ls -lh "$FINAL_APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GoogleWeatherIcons-2026-${{ inputs.icon_set }}-${{ inputs.theme_mode }}
+          path: output/*.apk
